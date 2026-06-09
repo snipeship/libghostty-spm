@@ -73,26 +73,81 @@ extension TerminalController {
         workingDirectory: String?,
         platformSetup: (inout ghostty_surface_config_s) -> Void
     ) -> ghostty_surface_t? {
-        guard let workingDirectory else {
-            return buildSurface(
-                app: app,
-                bridge: bridge,
-                configuration: configuration,
-                config: &config,
-                platformSetup: platformSetup
-            )
+        return withExecConfiguration(configuration.execConfiguration, config: &config) { config in
+            guard let workingDirectory else {
+                return buildSurface(
+                    app: app,
+                    bridge: bridge,
+                    configuration: configuration,
+                    config: &config,
+                    platformSetup: platformSetup
+                )
+            }
+
+            return workingDirectory.withCString { ptr in
+                config.working_directory = ptr
+                return buildSurface(
+                    app: app,
+                    bridge: bridge,
+                    configuration: configuration,
+                    config: &config,
+                    platformSetup: platformSetup
+                )
+            }
+        }
+    }
+
+    private func withExecConfiguration(
+        _ execConfiguration: TerminalExecConfiguration?,
+        config: inout ghostty_surface_config_s,
+        body: (inout ghostty_surface_config_s) -> ghostty_surface_t?
+    ) -> ghostty_surface_t? {
+        guard let execConfiguration else {
+            return body(&config)
         }
 
-        return workingDirectory.withCString { ptr in
-            config.working_directory = ptr
-            return buildSurface(
-                app: app,
-                bridge: bridge,
-                configuration: configuration,
-                config: &config,
-                platformSetup: platformSetup
-            )
+        var allocations: [UnsafeMutablePointer<CChar>] = []
+        var envStorage: UnsafeMutableBufferPointer<ghostty_env_var_s>?
+        defer {
+            envStorage?.deallocate()
+            allocations.forEach { free($0) }
         }
+
+        if let command = execConfiguration.command {
+            let pointer = strdup(command)
+            allocations.append(pointer!)
+            config.command = UnsafePointer(pointer)
+        }
+        if let initialInput = execConfiguration.initialInput {
+            let pointer = strdup(initialInput)
+            allocations.append(pointer!)
+            config.initial_input = UnsafePointer(pointer)
+        }
+        config.wait_after_command = execConfiguration.waitAfterCommand
+
+        let environment = execConfiguration.environment
+            .sorted { $0.key < $1.key }
+            .filter { !$0.key.isEmpty }
+        if !environment.isEmpty {
+            let buffer = UnsafeMutableBufferPointer<ghostty_env_var_s>.allocate(
+                capacity: environment.count
+            )
+            for (index, pair) in environment.enumerated() {
+                let key = strdup(pair.key)
+                let value = strdup(pair.value)
+                allocations.append(key!)
+                allocations.append(value!)
+                buffer[index] = ghostty_env_var_s(
+                    key: UnsafePointer(key),
+                    value: UnsafePointer(value)
+                )
+            }
+            envStorage = buffer
+            config.env_vars = buffer.baseAddress
+            config.env_var_count = environment.count
+        }
+
+        return body(&config)
     }
 
     private func buildSurface(

@@ -12,6 +12,9 @@
     extension AppTerminalView {
         override open func keyDown(with event: NSEvent) {
             inputHandler?.handleKeyDown(with: event)
+            if let text = event.characters, !text.isEmpty {
+                emitInputWrite(text)
+            }
         }
 
         override open func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -118,6 +121,7 @@
                     .input,
                     "paste binding bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))"
                 )
+                emitInputWrite(text)
             }
             _ = surface?.performBindingAction("paste_from_clipboard")
         }
@@ -132,6 +136,7 @@
         }
 
         override open func mouseDown(with event: NSEvent) {
+            onPointerDown?(event)
             window?.makeFirstResponder(self)
             let (x, y) = mousePoint(from: event)
             let mods = TerminalInputModifiers(from: event.modifierFlags)
@@ -250,6 +255,11 @@
                 y: event.scrollingDeltaY,
                 mods: scrollMods.rawValue
             )
+        }
+
+        func emitInputWrite(_ text: String) {
+            (delegate as? any TerminalSurfaceInputDelegate)?
+                .terminalDidWriteInput(TerminalInputWrite(text: text))
         }
 
         private func updatePointerSelectionRect(to point: CGPoint) {

@@ -18,7 +18,8 @@
         var pointerSelectionStartPoint: CGPoint?
         var lastPointerSelectionRect: CGRect?
         var pendingSelectionMenuPoint: CGPoint?
-        var onFocusChange: ((Bool) -> Void)?
+        public var onFocusChange: ((Bool) -> Void)?
+        public var onPointerDown: ((NSEvent) -> Void)?
 
         open weak var delegate: (any TerminalSurfaceViewDelegate)? {
             get { core.delegate }

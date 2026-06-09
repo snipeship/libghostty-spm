@@ -15,6 +15,7 @@
         /// (Shift+Tab / CSI Z) or multi-line paste-style injections.
         /// No-op when the surface has not been created yet.
         public func sendText(_ text: String) {
+            emitInputWrite(text)
             surface?.sendText(text)
         }
 
@@ -22,7 +23,10 @@
         /// "clear_screen"). Returns true when the action dispatched.
         @discardableResult
         public func performBindingAction(_ action: String) -> Bool {
-            surface?.performBindingAction(action) ?? false
+            if action.hasPrefix("text:") {
+                emitInputWrite(String(action.dropFirst("text:".count)))
+            }
+            return surface?.performBindingAction(action) ?? false
         }
     }
 #endif

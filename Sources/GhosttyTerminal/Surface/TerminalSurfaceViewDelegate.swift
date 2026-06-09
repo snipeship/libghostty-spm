@@ -78,6 +78,40 @@ public protocol TerminalSurfaceCommandFinishedDelegate: TerminalSurfaceViewDeleg
     func terminalDidFinishCommand(exitCode: Int?, durationNanos: UInt64)
 }
 
+public struct TerminalInputWrite: Sendable, Hashable {
+    public let containsLineInput: Bool
+    public let clearsCurrentLine: Bool
+    public let deletionCharacterCount: Int
+    public let nonWhitespaceCharacterCount: Int
+
+    public init(
+        containsLineInput: Bool,
+        clearsCurrentLine: Bool,
+        deletionCharacterCount: Int,
+        nonWhitespaceCharacterCount: Int
+    ) {
+        self.containsLineInput = containsLineInput
+        self.clearsCurrentLine = clearsCurrentLine
+        self.deletionCharacterCount = deletionCharacterCount
+        self.nonWhitespaceCharacterCount = nonWhitespaceCharacterCount
+    }
+
+    public init(text: String) {
+        let scalars = Array(text.unicodeScalars)
+        containsLineInput = scalars.contains { $0.value == 10 || $0.value == 13 }
+        clearsCurrentLine = scalars.contains { $0.value == 3 || $0.value == 21 }
+        deletionCharacterCount = scalars.filter { $0.value == 8 || $0.value == 127 }.count
+        nonWhitespaceCharacterCount = text.filter {
+            !$0.isWhitespace && !$0.isNewline && $0 != "\u{7F}" && $0 != "\u{08}"
+        }.count
+    }
+}
+
+@MainActor
+public protocol TerminalSurfaceInputDelegate: TerminalSurfaceViewDelegate {
+    func terminalDidWriteInput(_ input: TerminalInputWrite)
+}
+
 /// OSC 9 (iTerm2) / OSC 777 (rxvt-unicode) desktop notification.
 /// Empty title/body surface as empty strings rather than nil.
 @MainActor
