@@ -7,7 +7,15 @@
 
 import Foundation
 import GhosttyKit
-import MSDisplayLink
+
+/// Timing info for one render tick. Rendering is driven on demand (wakeups,
+/// input, layout) rather than by a fixed display-link cadence; this struct is
+/// all that remained of the former MSDisplayLink dependency.
+struct TerminalRenderTick {
+    var duration: TimeInterval
+    var timestamp: TimeInterval
+    var targetTimestamp: TimeInterval
+}
 
 /// Shared terminal state and logic used by both UIKit and AppKit views.
 ///
@@ -69,6 +77,15 @@ final class TerminalSurfaceCoordinator {
     private var pendingImmediateTick = true
     private var lastTickTimestamp: TimeInterval = 0
     private var tickScheduled = false
+    /// The last pixel size + scale actually sent to ghostty. AppKit calls both
+    /// `setFrameSize` and `layout` per resize (and layout passes run with an
+    /// unchanged size during sibling animations); without this, every pass
+    /// repeated `ghostty_surface_set_size` + the grid query + delegate fan-out.
+    private var lastSyncedSurfaceSize: (width: UInt32, height: UInt32, scale: Double)?
+    /// Whether the next tick must force a full re-render. Draw-on-wakeup
+    /// matches upstream Ghostty.app; `refresh()` on every tick defeated
+    /// ghostty's internal damage tracking with a full damage-all per frame.
+    private var pendingRefresh = true
 
     init() {
         bridge.onCellSizeChange = { [weak self] width, height in
@@ -176,6 +193,12 @@ final class TerminalSurfaceCoordinator {
             return
         }
 
+        if let last = lastSyncedSurfaceSize,
+           last.width == pixelWidth, last.height == pixelHeight, last.scale == scale {
+            TerminalDebugLog.log(.metrics, "sync skipped: surface size unchanged")
+            return
+        }
+
         TerminalDebugLog.log(
             .metrics,
             "sync view=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height)) scale=\(String(format: "%.2f", scale)) pixels=\(pixelWidth)x\(pixelHeight)"
@@ -183,6 +206,8 @@ final class TerminalSurfaceCoordinator {
 
         surface.setContentScale(x: scale, y: scale)
         surface.setSize(width: pixelWidth, height: pixelHeight)
+        lastSyncedSurfaceSize = (pixelWidth, pixelHeight, scale)
+        pendingRefresh = true
 
         guard let surfaceSize = surface.size(),
               surfaceSize.columns > 0, surfaceSize.rows > 0
@@ -237,6 +262,7 @@ final class TerminalSurfaceCoordinator {
         surface?.setOcclusion(effectiveSurfaceVisible)
 
         if canRenderFrame {
+            pendingRefresh = true
             requestImmediateTick()
         } else {
             stopDisplayLink()
@@ -257,6 +283,7 @@ final class TerminalSurfaceCoordinator {
         surface?.setOcclusion(effectiveSurfaceVisible)
 
         if active {
+            pendingRefresh = true
             synchronizeMetrics()
             renderImmediately()
         } else {
@@ -266,7 +293,7 @@ final class TerminalSurfaceCoordinator {
 
     // MARK: - Frame Rendering
 
-    func tick(context: DisplayLinkCallbackContext) {
+    func tick(context: TerminalRenderTick) {
         guard shouldRenderFrame(at: context.timestamp) else {
             return
         }
@@ -274,7 +301,13 @@ final class TerminalSurfaceCoordinator {
         lastTickTimestamp = context.timestamp
         TerminalDebugLog.log(.render, "tick")
         controller?.tick()
-        surface?.refresh()
+        // Draw-on-wakeup matches upstream Ghostty.app; a forced `refresh()`
+        // (full damage) is only needed after size/scale/visibility/focus
+        // transitions, not on every content frame.
+        if pendingRefresh {
+            pendingRefresh = false
+            surface?.refresh()
+        }
         surface?.draw()
         onPostRender?()
     }
@@ -283,6 +316,7 @@ final class TerminalSurfaceCoordinator {
 
     func setFocus(_ focused: Bool) {
         isSurfaceFocused = focused
+        pendingRefresh = true
         requestImmediateTick()
         TerminalDebugLog.log(.lifecycle, "focus=\(focused)")
         surface?.setFocus(focused)
@@ -322,6 +356,8 @@ final class TerminalSurfaceCoordinator {
         surface?.free()
         surface = nil
         lastMetrics = nil
+        lastSyncedSurfaceSize = nil
+        pendingRefresh = true
         pendingImmediateTick = true
         lastTickTimestamp = 0
         controller?.remove(bridge)
@@ -336,6 +372,10 @@ final class TerminalSurfaceCoordinator {
             .metrics,
             "cell size changed width=\(width) height=\(height)"
         )
+        // The grid metrics changed without the pixel size moving (e.g. a font
+        // change) — invalidate the size dedupe so the sync re-queries.
+        lastSyncedSurfaceSize = nil
+        pendingRefresh = true
         synchronizeMetrics()
         requestImmediateTick()
         onCellSizeDidChange?()
