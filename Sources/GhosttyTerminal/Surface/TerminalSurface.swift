@@ -184,6 +184,14 @@ public final class TerminalSurface {
         ghostty_surface_set_occlusion(s, visible)
     }
 
+    /// Targets the renderer's vsync display link at the display the surface
+    /// is actually on (CGDirectDisplayID).
+    func setDisplayID(_ id: UInt32) {
+        guard let s = surface else { return }
+        TerminalDebugLog.log(.lifecycle, "surface displayID=\(id)")
+        ghostty_surface_set_display_id(s, id)
+    }
+
     // MARK: - Size Query
 
     func size() -> TerminalGridMetrics? {

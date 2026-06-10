@@ -8,20 +8,19 @@
 import Foundation
 import GhosttyKit
 
-/// Timing info for one render tick. Rendering is driven on demand (wakeups,
-/// input, layout) rather than by a fixed display-link cadence; this struct is
-/// all that remained of the former MSDisplayLink dependency.
-struct TerminalRenderTick {
-    var duration: TimeInterval
-    var timestamp: TimeInterval
-    var targetTimestamp: TimeInterval
-}
-
 /// Shared terminal state and logic used by both UIKit and AppKit views.
 ///
-/// Platform views own a `TerminalSurfaceCoordinator` instance and set platform-specific
-/// hooks via closures. The core handles surface lifecycle, metrics
-/// synchronization, and frame rendering via scheduled wakeups.
+/// Platform views own a `TerminalSurfaceCoordinator` instance and set
+/// platform-specific hooks via closures. The core handles surface lifecycle
+/// and metrics synchronization.
+///
+/// Rendering is owned by libghostty, matching upstream Ghostty.app: each
+/// surface runs its own renderer thread, and the IOSurfaceLayer that ghostty
+/// installs as the view's layer redraws synchronously from the CA display
+/// callback whenever its bounds change (`needsDisplayOnBoundsChange`). The
+/// embedder never calls `ghostty_surface_draw`; "please repaint" signals
+/// (render/config-change actions, visibility restore) reduce to
+/// `ghostty_surface_refresh`, a renderer-thread wakeup.
 @MainActor
 final class TerminalSurfaceCoordinator {
     weak var delegate: (any TerminalSurfaceViewDelegate)? {
@@ -54,59 +53,27 @@ final class TerminalSurfaceCoordinator {
     var onMetricsUpdate: (() -> Void)?
     var onCellSizeDidChange: (() -> Void)?
 
-    /// Called after every display-link render (`tick`).
-    ///
-    /// When `synchronizeMetrics` sends a new pixel size to ghostty via
-    /// `setSize`, the underlying IOSurface is not rebuilt synchronously.
-    /// Until the next full render pass ghostty still uses the **old**
-    /// IOSurface, so it derives an incorrect `contentsScale` for the
-    /// IOSurfaceLayer (e.g. old-pixel-height / new-point-height → 4.62
-    /// instead of the expected 3.0). This causes a visible "jump" on
-    /// every layout change (keyboard show/hide, rotation, color-scheme
-    /// toggle, etc.).
-    ///
-    /// Platform views use this hook to silently enforce the correct
-    /// `contentsScale` and `frame` on sublayers after each render,
-    /// correcting any drift introduced by ghostty within a single frame.
-    var onPostRender: (() -> Void)?
-
     private var lastMetrics: TerminalViewportMetrics?
     private var isDisplayVisible = true
     private var isApplicationActive = true
-    private var isSurfaceFocused = false
-    private var pendingImmediateTick = true
-    private var lastTickTimestamp: TimeInterval = 0
-    private var tickScheduled = false
+    private var isWindowOccluded = false
+    private var isViewAttached = true
     /// The last pixel size + scale actually sent to ghostty. AppKit calls both
     /// `setFrameSize` and `layout` per resize (and layout passes run with an
     /// unchanged size during sibling animations); without this, every pass
     /// repeated `ghostty_surface_set_size` + the grid query + delegate fan-out.
     private var lastSyncedSurfaceSize: (width: UInt32, height: UInt32, scale: Double)?
-    /// Whether the next tick must force a full re-render. Draw-on-wakeup
-    /// matches upstream Ghostty.app; `refresh()` on every tick defeated
-    /// ghostty's internal damage tracking with a full damage-all per frame.
-    private var pendingRefresh = true
 
     init() {
         bridge.onCellSizeChange = { [weak self] width, height in
             self?.handleCellSizeChange(width: width, height: height)
         }
+        // Core-driven repaint requests (GHOSTTY_ACTION_RENDER /
+        // CONFIG_CHANGE) wake the surface's renderer thread; they must not
+        // force a synchronous main-thread draw.
         bridge.onRenderRequest = { [weak self] in
-            self?.requestImmediateTick()
+            self?.surface?.refresh()
         }
-    }
-
-    func requestImmediateTick() {
-        pendingImmediateTick = true
-        scheduleTickIfNeeded()
-    }
-
-    func startDisplayLink() {
-        scheduleTickIfNeeded()
-    }
-
-    func stopDisplayLink() {
-        tickScheduled = false
     }
 
     // MARK: - Surface Lifecycle
@@ -152,17 +119,11 @@ final class TerminalSurfaceCoordinator {
         let newSurface = TerminalSurface(rawSurface)
         surface = newSurface
         newSurface.setOcclusion(effectiveSurfaceVisible)
-        controller.shouldProcessWakeup = { [weak self] in
-            self?.canRenderFrame == true
-        }
-        controller.onWakeup = { [weak self] in
-            self?.requestImmediateTick()
-        }
         TerminalDebugLog.log(.lifecycle, "surface rebuild succeeded")
         (delegate as? any TerminalSurfaceLifecycleDelegate)?
             .terminalDidAttachSurface(newSurface)
         synchronizeMetrics()
-        requestImmediateTick()
+        newSurface.refresh()
     }
 
     // MARK: - Metrics
@@ -204,10 +165,14 @@ final class TerminalSurfaceCoordinator {
             "sync view=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height)) scale=\(String(format: "%.2f", scale)) pixels=\(pixelWidth)x\(pixelHeight)"
         )
 
-        surface.setContentScale(x: scale, y: scale)
+        // Upstream parity: the content scale is pushed only when it actually
+        // changes (backing-store/screen transitions), never per size change.
+        if lastSyncedSurfaceSize?.scale != scale {
+            surface.setContentScale(x: scale, y: scale)
+        }
         surface.setSize(width: pixelWidth, height: pixelHeight)
         lastSyncedSurfaceSize = (pixelWidth, pixelHeight, scale)
-        pendingRefresh = true
+        TerminalSurfaceCoordinator.surfaceResizeObserver?(.synced)
 
         guard let surfaceSize = surface.size(),
               surfaceSize.columns > 0, surfaceSize.rows > 0
@@ -241,83 +206,69 @@ final class TerminalSurfaceCoordinator {
         onMetricsUpdate?()
     }
 
+    /// Host-installable probe counting real (non-deduped) surface size syncs.
+    /// Set once at startup (e.g. by a benchmarking harness); nil in production.
+    nonisolated(unsafe) static var surfaceResizeObserver: ((SurfaceResizeEvent) -> Void)?
+
+    enum SurfaceResizeEvent {
+        case synced
+    }
+
     func fitToSize() {
         if surface == nil {
             rebuildIfReady()
         } else {
             synchronizeMetrics()
         }
-        if surface != nil {
-            requestImmediateTick()
-        }
     }
 
+    // MARK: - Visibility
+
     func setDisplayVisible(_ visible: Bool) {
-        guard isDisplayVisible != visible else {
-            surface?.setOcclusion(effectiveSurfaceVisible)
-            return
-        }
-
+        guard isDisplayVisible != visible else { return }
         isDisplayVisible = visible
-        surface?.setOcclusion(effectiveSurfaceVisible)
-
-        if canRenderFrame {
-            pendingRefresh = true
-            requestImmediateTick()
-        } else {
-            stopDisplayLink()
-        }
+        applyOcclusion(repaintOnReveal: true)
     }
 
     func setApplicationActive(_ active: Bool) {
-        guard isApplicationActive != active else {
-            if active {
-                renderImmediately()
-            } else {
-                stopDisplayLink()
-            }
-            return
-        }
-
+        guard isApplicationActive != active else { return }
         isApplicationActive = active
-        surface?.setOcclusion(effectiveSurfaceVisible)
-
         if active {
-            pendingRefresh = true
             synchronizeMetrics()
-            renderImmediately()
-        } else {
-            stopDisplayLink()
         }
+        applyOcclusion(repaintOnReveal: true)
     }
 
-    // MARK: - Frame Rendering
+    func setWindowOccluded(_ occluded: Bool) {
+        guard isWindowOccluded != occluded else { return }
+        isWindowOccluded = occluded
+        applyOcclusion(repaintOnReveal: true)
+    }
 
-    func tick(context: TerminalRenderTick) {
-        guard shouldRenderFrame(at: context.timestamp) else {
-            return
-        }
-        pendingImmediateTick = false
-        lastTickTimestamp = context.timestamp
-        TerminalDebugLog.log(.render, "tick")
-        controller?.tick()
-        // Draw-on-wakeup matches upstream Ghostty.app; a forced `refresh()`
-        // (full damage) is only needed after size/scale/visibility/focus
-        // transitions, not on every content frame.
-        if pendingRefresh {
-            pendingRefresh = false
+    /// A view detached from the hierarchy (warm cached tile, focus-mode
+    /// sibling) still owns its layer; without this the renderer keeps
+    /// drawing frames into a layer nobody composites.
+    func setViewAttached(_ attached: Bool) {
+        guard isViewAttached != attached else { return }
+        isViewAttached = attached
+        applyOcclusion(repaintOnReveal: true)
+    }
+
+    /// Pushes the effective visibility into ghostty. Occlusion only pauses
+    /// ghostty's renderer; the app mailbox keeps draining on wakeups so core
+    /// threads are never blocked behind a hidden surface (a suppressed,
+    /// full mailbox would stall PTY/IO threads or deadlock host-managed
+    /// output fed from the main thread).
+    private func applyOcclusion(repaintOnReveal: Bool) {
+        surface?.setOcclusion(effectiveSurfaceVisible)
+        if repaintOnReveal, effectiveSurfaceVisible {
             surface?.refresh()
         }
-        surface?.draw()
-        onPostRender?()
     }
 
     // MARK: - Focus
 
     func setFocus(_ focused: Bool) {
-        isSurfaceFocused = focused
-        pendingRefresh = true
-        requestImmediateTick()
         TerminalDebugLog.log(.lifecycle, "focus=\(focused)")
         surface?.setFocus(focused)
         (delegate as? any TerminalSurfaceFocusDelegate)?
@@ -344,12 +295,9 @@ final class TerminalSurfaceCoordinator {
 
     private func tearDownSurface(removingBridgeFrom controller: TerminalController?) {
         TerminalDebugLog.log(.lifecycle, "tear down surface")
-        tickScheduled = false
         if let session = configuration.inMemorySession {
             session.clearSurface(ifMatches: surface?.rawValue)
         }
-        controller?.onWakeup = nil
-        controller?.shouldProcessWakeup = nil
         bridge.rawSurface = nil
         let hadSurface = surface != nil
         surface?.setFocus(false)
@@ -357,9 +305,6 @@ final class TerminalSurfaceCoordinator {
         surface = nil
         lastMetrics = nil
         lastSyncedSurfaceSize = nil
-        pendingRefresh = true
-        pendingImmediateTick = true
-        lastTickTimestamp = 0
         controller?.remove(bridge)
         if hadSurface {
             (delegate as? any TerminalSurfaceLifecycleDelegate)?
@@ -375,75 +320,17 @@ final class TerminalSurfaceCoordinator {
         // The grid metrics changed without the pixel size moving (e.g. a font
         // change) — invalidate the size dedupe so the sync re-queries.
         lastSyncedSurfaceSize = nil
-        pendingRefresh = true
         synchronizeMetrics()
-        requestImmediateTick()
+        surface?.refresh()
         onCellSizeDidChange?()
     }
 
-    private func shouldRenderFrame(at _: TimeInterval) -> Bool {
-        guard canRenderFrame else {
-            return false
-        }
-        return pendingImmediateTick || lastTickTimestamp == 0
-    }
-
-    private func scheduleTickIfNeeded() {
-        guard canRenderFrame else {
-            tickScheduled = false
-            return
-        }
-        guard !tickScheduled else {
-            return
-        }
-        tickScheduled = true
-        TerminalDebugLog.log(.lifecycle, "tick scheduled")
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            tickScheduled = false
-            let timestamp = Self.monotonicTimestamp()
-            tick(
-                context: .init(
-                    duration: 0,
-                    timestamp: timestamp,
-                    targetTimestamp: timestamp
-                )
-            )
-        }
-    }
-
-    private static func monotonicTimestamp() -> TimeInterval {
-        ProcessInfo.processInfo.systemUptime
-    }
-
     private var effectiveSurfaceVisible: Bool {
-        isDisplayVisible && isApplicationActive
-    }
-
-    private var canRenderFrame: Bool {
-        effectiveSurfaceVisible && isAttached()
+        isDisplayVisible && isApplicationActive && !isWindowOccluded && isViewAttached
     }
 
     private var hasValidViewSize: Bool {
         let size = viewSize()
         return size.width > 0 && size.height > 0
-    }
-
-    private func renderImmediately() {
-        guard canRenderFrame else {
-            tickScheduled = false
-            return
-        }
-
-        pendingImmediateTick = true
-        tickScheduled = false
-        let timestamp = Self.monotonicTimestamp()
-        tick(
-            context: .init(
-                duration: 0,
-                timestamp: timestamp,
-                targetTimestamp: timestamp
-            )
-        )
     }
 }

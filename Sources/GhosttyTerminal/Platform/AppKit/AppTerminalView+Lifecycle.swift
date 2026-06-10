@@ -52,6 +52,7 @@
         override open func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             removeWindowObservers()
+            core.setViewAttached(window != nil)
             if window != nil {
                 // SwiftUI/AppKit can temporarily detach and reattach the terminal view while
                 // diffing the view hierarchy. Rebuilding on every reattach discards Ghostty's
@@ -61,11 +62,17 @@
                 } else {
                     core.synchronizeMetrics()
                 }
-                updateMetalLayerMetrics()
+                syncLayerContentsScale()
                 updateColorScheme()
-                core.startDisplayLink()
-                core.requestImmediateTick()
+                syncSurfaceDisplayID()
+                syncWindowOcclusion()
 
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(windowDidChangeOcclusionState),
+                    name: NSWindow.didChangeOcclusionStateNotification,
+                    object: window
+                )
                 NotificationCenter.default.addObserver(
                     self,
                     selector: #selector(windowDidBecomeKey),
@@ -94,9 +101,29 @@
                     object: window
                 )
             } else {
-                core.stopDisplayLink()
                 core.setFocus(false)
             }
+        }
+
+        @objc func windowDidChangeOcclusionState(_: Notification) {
+            syncWindowOcclusion()
+        }
+
+        private func syncWindowOcclusion() {
+            let occluded = window.map { !$0.occlusionState.contains(.visible) } ?? false
+            core.setWindowOccluded(occluded)
+        }
+
+        /// Tells libghostty which display the surface sits on so its vsync
+        /// CVDisplayLink paces against that display's refresh rate (upstream
+        /// SurfaceView parity; matters for mixed 60Hz/120Hz setups).
+        private func syncSurfaceDisplayID() {
+            guard let screen = window?.screen,
+                  let number = screen.deviceDescription[
+                      NSDeviceDescriptionKey("NSScreenNumber")
+                  ] as? NSNumber
+            else { return }
+            surface?.setDisplayID(number.uint32Value)
         }
 
         @objc func windowDidBecomeKey(_: Notification) {
@@ -118,9 +145,9 @@
             // layout pass and re-introduce the drift we're trying to fix.
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                updateMetalLayerMetrics()
+                syncLayerContentsScale()
                 core.synchronizeMetrics()
-                core.requestImmediateTick()
+                syncSurfaceDisplayID()
             }
         }
 
@@ -143,67 +170,46 @@
                 name: NSWindow.didChangeScreenNotification,
                 object: nil
             )
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSWindow.didChangeOcclusionStateNotification,
+                object: nil
+            )
         }
 
         override open func setFrameSize(_ newSize: NSSize) {
             super.setFrameSize(newSize)
             core.fitToSize()
-            core.requestImmediateTick()
         }
 
         override open func layout() {
             super.layout()
             core.fitToSize()
-            core.requestImmediateTick()
         }
 
         override open func viewDidChangeBackingProperties() {
             super.viewDidChangeBackingProperties()
-            updateMetalLayerMetrics()
+            syncLayerContentsScale()
             core.fitToSize()
-            core.requestImmediateTick()
         }
 
         public func fitToSize() {
             core.fitToSize()
         }
 
-        func updateMetalLayerMetrics() {
-            guard bounds.width > 0, bounds.height > 0 else { return }
+        /// Keeps the live layer's contentsScale in step with the window's
+        /// backing scale across display transitions. Ghostty owns the layer
+        /// (an IOSurfaceLayer it installed at surface creation); without this
+        /// write, text renders at the wrong size after the window crosses to
+        /// a display with a different backingScaleFactor.
+        func syncLayerContentsScale() {
+            guard let layer else { return }
             let scale = core.scaleFactor()
-            // Write to the actually-attached backing layer (not just the
-            // cached `metalLayer` ivar). The render pipeline can swap
-            // `self.layer` to an IOSurfaceLayer for IOSurface-backed
-            // compositing; once that happens the cached CAMetalLayer
-            // reference is detached from the view tree and writes to its
-            // contentsScale are no-ops as far as what's visible. The
-            // observable symptom is text rendered at half size after the
-            // window crosses to a display with a different
-            // backingScaleFactor.
-            layer?.contentsScale = scale
-            if let metal = layer as? CAMetalLayer {
-                metal.drawableSize = CGSize(
-                    width: bounds.width * scale,
-                    height: bounds.height * scale
-                )
-            }
-            // Mirror to the cached ivar in case anything else still
-            // reads through it during a transitional layout pass.
-            metalLayer?.contentsScale = scale
-            metalLayer?.drawableSize = CGSize(
-                width: bounds.width * scale,
-                height: bounds.height * scale
-            )
-        }
-
-        func enforceMetalLayerScale() {
-            let scale = core.scaleFactor()
-            if let layer, layer.contentsScale != scale {
-                layer.contentsScale = scale
-            }
-            if let metalLayer, metalLayer.contentsScale != scale {
-                metalLayer.contentsScale = scale
-            }
+            guard layer.contentsScale != scale else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contentsScale = scale
+            CATransaction.commit()
         }
 
         override open func viewDidChangeEffectiveAppearance() {

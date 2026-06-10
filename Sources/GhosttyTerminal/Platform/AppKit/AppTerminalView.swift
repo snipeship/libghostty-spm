@@ -12,7 +12,6 @@
     @MainActor
     open class AppTerminalView: NSView {
         let core = TerminalSurfaceCoordinator()
-        var metalLayer: CAMetalLayer?
         var inputHandler: TerminalKeyEventHandler?
         var lastPerformKeyEvent: TimeInterval?
         var pointerSelectionStartPoint: CGPoint?
@@ -55,19 +54,13 @@
         }
 
         func commonInit() {
-            wantsLayer = true
-
-            let metal = CAMetalLayer()
-            metal.device = MTLCreateSystemDefaultDevice()
-            metal.pixelFormat = .bgra8Unorm
-            metal.framebufferOnly = true
-            metal.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-            metal.isOpaque = false
-            metal.backgroundColor = NSColor.clear.cgColor
-            layer = metal
-            metalLayer = metal
-            layer?.backgroundColor = NSColor.clear.cgColor
-
+            // No layer is created here on purpose. Ghostty's Metal renderer
+            // installs its own IOSurfaceLayer as this view's layer at surface
+            // creation, in layer-hosting order (`layer` assigned before
+            // `wantsLayer`), with needsDisplayOnBoundsChange so live resizes
+            // redraw synchronously inside the same CA commit. Pre-installing a
+            // CAMetalLayer here only created a dead layer that was swapped
+            // out and then uselessly maintained on every size change.
             inputHandler = TerminalKeyEventHandler(view: self)
             setupTrackingArea()
 
@@ -90,12 +83,6 @@
                         nsview: Unmanaged.passUnretained(self).toOpaque()
                     )
                 )
-            }
-            core.onMetricsUpdate = { [weak self] in
-                self?.updateMetalLayerMetrics()
-            }
-            core.onPostRender = { [weak self] in
-                self?.enforceMetalLayerScale()
             }
         }
 

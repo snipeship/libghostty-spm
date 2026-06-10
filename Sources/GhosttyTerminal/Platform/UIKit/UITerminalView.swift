@@ -125,9 +125,6 @@
             core.onCellSizeDidChange = { [weak self] in
                 self?.refreshTextInputGeometry(reason: "cell-size-action")
             }
-            core.onPostRender = { [weak self] in
-                self?.enforceSublayerScale()
-            }
 
             setupApplicationLifecycleObservers()
             syncApplicationActiveState()

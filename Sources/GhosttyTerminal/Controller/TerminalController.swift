@@ -56,8 +56,6 @@ public final class TerminalController {
     var renderedConfigContents: String = TerminalController.defaultRenderedConfig
 
     public internal(set) var lastConfigurationIssue: String?
-    var onWakeup: (() -> Void)?
-    var shouldProcessWakeup: (() -> Bool)?
 
     // MARK: - Config Resolution State
 
@@ -288,13 +286,10 @@ public final class TerminalController {
     }
 
     func handleWakeup() {
-        guard shouldProcessWakeup?() ?? true else {
-            TerminalDebugLog.log(.lifecycle, "wakeup suspended")
-            return
-        }
-
+        // Always drain the app mailbox: it is a bounded queue (64) that core
+        // threads block on when full. Occlusion gates rendering only — never
+        // mailbox processing.
         tick()
-        onWakeup?()
     }
 
     private static func initializeRuntimeIfNeeded() {
